@@ -6,8 +6,8 @@
 #include <Preferences.h>
 #include <PubSubClient.h>
 
-#define MQTT_BROKER "192.168.1.39"
-#define MQTT_PORT 1883
+#define MQTT_BROKER "pummiphach.trueddns.com"
+#define MQTT_PORT 38314
 #define MQTT_CLIENT_ID "ESP32_Box1"
 #define MQTT_AUTH_KEY "b29c21ee-b927-4aed-be57-5d20e4b9b42a"
 
