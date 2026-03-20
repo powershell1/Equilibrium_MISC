@@ -6,10 +6,12 @@
 #include <Preferences.h>
 #include <PubSubClient.h>
 
+#define DEVICE_SERIAL "I001"
+#define AUTH_KEY "bee803b2-694a-422a-bf6c-2a39d65cd4ee"
+
 #define MQTT_BROKER "pummiphach.trueddns.com"
 #define MQTT_PORT 38314
 #define MQTT_CLIENT_ID "ESP32_Box1"
-#define MQTT_AUTH_KEY "b29c21ee-b927-4aed-be57-5d20e4b9b42a"
 
 // Generate unique UUIDs: https://www.uuidgenerator.net/
 #define SERVICE_UUID              "2491c78b-f009-4831-b0bf-d2c6eeef6dae"
@@ -24,17 +26,48 @@ PubSubClient mqttClient(espClient);
 // Used to defer WiFi connection to the main loop to avoid watchdog timeouts
 String pendingSSID = "";
 String pendingPass = "";
+String pendingUserId = "";
 bool pendingWiFiConnect = false;
 
-void connectToMQTT() {
+void setState(bool state) {
+  Serial.print("Setting outlet state to: ");
+  Serial.println(state ? "ON" : "OFF");
+}
+
+void mqttMessageCallback(char* topic, byte* payload, unsigned int length) {
+  /*
+  Serial.print("Message received on topic: ");
+  Serial.println(topic);
+  Serial.print("Payload: ");
+  for (unsigned int i = 0; i < length; i++) {
+    Serial.print((char)payload[i]);
+  }
+  Serial.println();
+  */
+ setState((char)payload[0] == '1');
+}
+
+void connectToMQTT(String userId = "") {
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("Cannot connect to MQTT: WiFi not connected.");
     return;
   }
   if (!mqttClient.connected()) {
     Serial.print("Connecting to MQTT... ");
-    if (mqttClient.connect(MQTT_CLIENT_ID, "esp32", MQTT_AUTH_KEY)) {
+    if (mqttClient.connect(MQTT_CLIENT_ID, DEVICE_SERIAL, AUTH_KEY)) {
       Serial.println("connected to MQTT!");
+      // Subscribe to outlet state updates
+      String outletTopic = "outlet-state/" + String(DEVICE_SERIAL) + "/0";
+      mqttClient.subscribe(outletTopic.c_str());
+      Serial.print("Subscribed to: ");
+      Serial.println(outletTopic);
+      // Send packet
+      if (userId == "") {
+        Serial.println("No user ID provided, skipping change-user publish.");
+        return;
+      }
+      String payload = "{\"userId\":\"" + userId + "\"}";
+      mqttClient.publish("change-user", payload.c_str());
     } else {
       Serial.print("failed, rc=");
       Serial.println(mqttClient.state());
@@ -65,11 +98,14 @@ class WiFiCharacteristicCallbacks: public BLECharacteristicCallbacks {
         if (commaIndex != -1) {
           String ssid = value.substring(0, commaIndex);
           String pass = value.substring(commaIndex + 1);
+          String userId = value.substring(commaIndex + 2);
           ssid.trim();
           pass.trim();
-          
+          userId.trim();
+
           pendingSSID = ssid;
           pendingPass = pass;
+          pendingUserId = userId;
           pendingWiFiConnect = true;
 
           Serial.println("WiFi connection scheduled in main loop...");
@@ -109,6 +145,7 @@ void setup() {
 
   // Setup MQTT server before attempting connection
   mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
+  mqttClient.setCallback(mqttMessageCallback);
 
   // Initialize WiFi in station mode (for scanning)
   WiFi.mode(WIFI_STA);
@@ -116,8 +153,11 @@ void setup() {
 
   // Try to connect with saved credentials
   preferences.begin("wifi", true); // true = read-only
+  // Debug
+  preferences.putString("userId", "A001");
   String savedSSID = preferences.getString("ssid", "");
   String savedPass = preferences.getString("password", "");
+  String savedUserId = preferences.getString("userId", "");
   preferences.end();
   
   if (savedSSID.length() > 0) {
@@ -201,11 +241,12 @@ void loop() {
     
     if (WiFi.status() == WL_CONNECTED) {
       Serial.println("WiFi connected!");
-      connectToMQTT();
+      connectToMQTT(pendingUserId);
       // Save SSID and password to persistent memory
       preferences.begin("wifi", false);
       preferences.putString("ssid", pendingSSID);
       preferences.putString("password", pendingPass);
+      preferences.putString("userId", pendingUserId);
       preferences.end();
       Serial.println("Credentials saved to device memory.");
       if (pCharacteristic) {
@@ -226,10 +267,9 @@ void loop() {
       mqttClient.loop();
     }
     
-    // Example: send measurement every 5 seconds
     static unsigned long lastMsg = 0;
     unsigned long now = millis();
-    if (now - lastMsg > 5000) {
+    if (now - lastMsg > 30000) { // 30 seconds
       lastMsg = now;
       // Provide dummy data to match the function signature
       sendMeasurementData(220.0, 1.5, 330.0, 12.5, 50.0, 0.95);

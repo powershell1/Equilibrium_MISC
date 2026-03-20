@@ -20,6 +20,7 @@ await mongoClient.connect();
 const database = mongoClient.db('Equilibrium');
 const usersCollection = database.collection('Users');
 const measurementsCollection = database.collection('Measurement');
+const iotCollection = database.collection('IoT');
 
 const MeasurementFrequency = {
   DAILY: 'daily',
@@ -64,10 +65,10 @@ async function startServer() {
   aedes.authenticate = async (client, username, password, callback) => {
     const clientId = client.id;
     if (password) {
-      const user = await usersCollection.findOne({ iot_auth: new UUID(password.toString()) });
-      if (user) {
-        console.log(user.userId);
-        authenticatedClients.set(clientId, user.userId);
+      const iotDevice = await iotCollection.findOne({ iotId: username, iotAuth: new UUID(password.toString()) });
+      if (iotDevice) {
+        const deviceId = username;
+        authenticatedClients.set(clientId, deviceId);
         callback(null, true); // Authorized
       } else {
         const error = new Error('Authentication failed');
@@ -85,21 +86,64 @@ async function startServer() {
   aedes.on('publish', async (packet, client) => {
     if (packet.topic === 'send-measurement' && authenticatedClients.has(client ? client.id : '')) {
       const payload = packet.payload.toString();
-      const userId = authenticatedClients.get(client.id);
+      const deviceId = authenticatedClients.get(client.id);
       const timestamp = new Date();
       const measurementData = MeasurementData.fromPayload(payload);
       const measurementRecord = {
-        userId: userId,
+        iotId: deviceId,
         timestamp: timestamp,
         ...measurementData
       };
       await measurementsCollection.insertOne(measurementRecord);
-      console.log(`[send-measurement] Received measurement from ${client.id} (User ID: ${userId}): ${payload}`);
+      console.log(`[send-measurement] Received measurement from ${client.id} (Device ID: ${deviceId}): ${payload}`);
+    } else if (packet.topic === 'change-user' && authenticatedClients.has(client ? client.id : '')) {
+      const payload = packet.payload.toString();
+      const deviceId = authenticatedClients.get(client.id);
+      /*
+      await usersCollection.updateMany(
+        { iotDevices: deviceId },
+        { $pull: { iotDevices: deviceId } }
+      );
+      */
+      console.log(`[change-user] Device ID ${deviceId} has been unlinked from any user and client ${client.id} has been logged out.`);
+      try {
+        const data = JSON.parse(payload);
+        const newUserId = data.userId;
+        if (!newUserId) {
+          console.warn(`[change-user] Payload missing userId. Device ID ${deviceId} remains unlinked.`);
+          return;
+        }
+        const user = await usersCollection.findOne({ userId: newUserId });
+        if (user) {
+          await usersCollection.updateOne(
+            { userId: newUserId },
+            { $addToSet: { iotDevices: deviceId } }
+          );
+          console.log(`[change-user] Device ID ${deviceId} has been linked to user with auth ${newUserId}.`);
+        } else {
+          console.warn(`[change-user] No user found with auth ${newUserId}. Device ID ${deviceId} remains unlinked.`);
+        }
+      } catch (error) {
+        console.error('Error processing change-user payload:', error);
+      }
     }
   });
 
-  aedes.on('client', (client) => {
+  aedes.on('client', async (client) => {
     console.log(`Client connected: ${client.id}`);
+    if (authenticatedClients.has(client.id)) {
+      const iotDevice = await iotCollection.findOne({ iotId: authenticatedClients.get(client.id) });
+      if (iotDevice) {
+        console.log(`Publishing initial state for device ${iotDevice.iotId} to client ${client.id}`);
+        setTimeout(() => {
+          const stateTopic = `outlet-state/${iotDevice.iotId}/0`;
+          const statePayload = Buffer.from(String(iotDevice.outlets[0].state));
+          aedes.publish({ topic: stateTopic, payload: statePayload }, (err) => {
+            if (err) console.error('Publish error:', err);
+          });
+        }, 1500); // Delay to ensure client is ready to receive messages
+      }
+    }
   });
 
   aedes.on('clientDisconnect', (client) => {
@@ -124,7 +168,7 @@ async function startServer() {
     try {
       const user = await usersCollection.findOne({ email: email, password: password });
       if (user) {
-        res.json({ success: true, message: 'Login successful', user_auth: user.user_auth, iot_auth: user.iot_auth });
+        res.json({ success: true, message: 'Login successful', userAuth: user.userAuth, iotAuth: user.iotAuth });
       } else {
         res.json({ success: false, message: 'Invalid credentials' });
       }
@@ -134,15 +178,113 @@ async function startServer() {
     }
   });
 
+  app.get('/api/user-info', async (req, res) => {
+    const authHeader = req.headers['authorization'];
+    try {
+      const user = await usersCollection.findOne({ userAuth: new UUID(authHeader) });
+      if (user) {
+        res.json({ success: true, userInfo: { userId: user.userId, username: user.username, email: user.email, iotDevices: user.iotDevices || [] } });
+      } else {
+        res.status(401).json({ success: false, message: 'Unauthorized' });
+      }
+    } catch (error) {
+      console.error('Error fetching user info:', error);
+      res.status(500).json({ success: false, message: 'Internal server error' });
+    }
+  });
+
+  app.get('/api/iot-info', async (req, res) => {
+    const authHeader = req.headers['authorization'];
+    const iotId = req.query.iotId;
+    try {
+      const user = await usersCollection.findOne({ userAuth: new UUID(authHeader) });
+      if (!user) {
+        return res.status(401).json({ success: false, message: 'Unauthorized' });
+      }
+      if (!user.iotDevices || !user.iotDevices.includes(iotId)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: You do not have access to this IoT device' });
+      }
+      const iotDevice = await iotCollection.findOne({ iotId: iotId });
+      if (iotDevice) {
+        const { _id, iotAuth, ...iotInfo } = iotDevice;
+        res.json({ success: true, iotInfo: iotInfo });
+      } else {
+        res.status(404).json({ success: false, message: 'IoT device not found' });
+      }
+    } catch (error) {
+      console.error('Error fetching IoT info:', error);
+      res.status(500).json({ success: false, message: 'Internal server error' });
+    }
+  });
+  
+  app.get('/api/iot-state', async (req, res) => {
+    const authHeader = req.headers['authorization'];
+    const iotId = req.query.iotId;
+    try {
+      const user = await usersCollection.findOne({ userAuth: new UUID(authHeader) });
+      if (!user) {
+        return res.status(401).json({ success: false, message: 'Unauthorized' });
+      }
+      if (!user.iotDevices || !user.iotDevices.includes(iotId)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: You do not have access to this IoT device' });
+      }
+      const iotDevice = await iotCollection.findOne({ iotId: iotId });
+      if (iotDevice) {
+        const outletState = iotDevice.outlets[0].state;
+        res.json({ success: true, state: outletState });
+      } else {
+        res.status(404).json({ success: false, message: 'IoT device not found' });
+      }
+    } catch (error) {
+      console.error('Error fetching IoT state:', error);
+      res.status(500).json({ success: false, message: 'Internal server error' });
+    }
+  });
+
+  app.post('/api/iot-state', async (req, res) => {
+    const authHeader = req.headers['authorization'];
+    try {
+      const user = await usersCollection.findOne({ userAuth: new UUID(authHeader) });
+      if (user) {
+        const { iotId, newState } = req.body;
+        if (!user.iotDevices || !user.iotDevices.includes(iotId)) {
+          return res.status(403).json({ success: false, message: 'Forbidden: You do not have access to this IoT device' });
+        }
+        
+        await iotCollection.updateOne(
+          { iotId: iotId },
+          { $set: { "outlets.0.state": newState } }
+        );
+
+        // Publish to MQTT. Ensure payload is a Buffer and handle the callback
+        // to prevent Aedes from throwing an error if callback is missing.
+        aedes.publish({ 
+          topic: `outlet-state/${iotId}/0`, 
+          payload: Buffer.from(String(newState)),
+          qos: 0,
+          retain: false
+        }, (err) => {
+          if (err) console.error('Publish error:', err);
+        });
+
+        res.json({ success: true, message: 'Outlet state updated successfully' });
+      } else {
+        res.status(401).json({ success: false, message: 'Unauthorized' });
+      }
+    } catch (error) {
+      console.error('Error fetching user info:', error);
+      res.status(500).json({ success: false, message: 'Internal server error' });
+    }
+  });
+
   app.get('/api/measurements', async (req, res) => {
     const measurementFrequency = req.query.frequency;
     const authHeader = req.headers['authorization'];
     try {
-      const user = await usersCollection.findOne({ user_auth: new UUID(authHeader) });
+      const user = await usersCollection.findOne({ userAuth: new UUID(authHeader) });
       if (!user) {
         return res.status(401).json({ success: false, message: 'Unauthorized' });
       }
-      const userId = user.userId;
       let startDate;
       const now = new Date();
       switch (measurementFrequency.toLowerCase()) {
@@ -161,8 +303,12 @@ async function startServer() {
         default:
           return res.status(400).json({ success: false, message: 'Invalid measurement frequency' });
       }
-      const measurements = await measurementsCollection.find({ userId: userId, timestamp: { $gte: startDate } }).toArray();
-      res.json({ success: true, measurements: measurements });
+      const iotDevices = user.iotDevices || [];
+      const measurementsPromises = iotDevices.map(async (deviceId) => {
+        return await measurementsCollection.find({ iotId: deviceId, timestamp: { $gte: startDate } }).toArray();
+      });
+      const measurements = await Promise.all(measurementsPromises);
+      res.json({ success: true, measurements: measurements.flat() });
     } catch (error) {
       console.error('Error fetching measurements:', error);
       res.status(500).json({ success: false, message: 'Internal server error' });
