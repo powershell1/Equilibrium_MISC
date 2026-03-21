@@ -5,6 +5,11 @@
 #include <WiFi.h>
 #include <Preferences.h>
 #include <PubSubClient.h>
+#include <PZEM004Tv30.h>
+
+#define PZEM_RX_PIN 16
+#define PZEM_TX_PIN 17
+#define PZEM_SERIAL Serial2
 
 #define DEVICE_SERIAL "I001"
 #define AUTH_KEY "bee803b2-694a-422a-bf6c-2a39d65cd4ee"
@@ -13,7 +18,8 @@
 #define MQTT_PORT 38314
 #define MQTT_CLIENT_ID "ESP32_Box1"
 
-// Generate unique UUIDs: https://www.uuidgenerator.net/
+#define RELAY_PIN 19
+
 #define SERVICE_UUID              "2491c78b-f009-4831-b0bf-d2c6eeef6dae"
 #define WIFI_CONNECTING_CHAR_UUID "8162059c-5c7d-4b38-b0c3-439f29fed5f1"
 
@@ -22,6 +28,7 @@ BLECharacteristic *pCharacteristic = nullptr;
 Preferences preferences;
 WiFiClient espClient;
 PubSubClient mqttClient(espClient);
+PZEM004Tv30 pzem(PZEM_SERIAL, PZEM_RX_PIN, PZEM_TX_PIN);
 
 // Used to defer WiFi connection to the main loop to avoid watchdog timeouts
 String pendingSSID = "";
@@ -32,19 +39,11 @@ bool pendingWiFiConnect = false;
 void setState(bool state) {
   Serial.print("Setting outlet state to: ");
   Serial.println(state ? "ON" : "OFF");
+  digitalWrite(RELAY_PIN, state ? HIGH : LOW);
 }
 
 void mqttMessageCallback(char* topic, byte* payload, unsigned int length) {
-  /*
-  Serial.print("Message received on topic: ");
-  Serial.println(topic);
-  Serial.print("Payload: ");
-  for (unsigned int i = 0; i < length; i++) {
-    Serial.print((char)payload[i]);
-  }
-  Serial.println();
-  */
- setState((char)payload[0] == '1');
+  setState((char)payload[0] == '1');
 }
 
 void connectToMQTT(String userId = "") {
@@ -93,12 +92,16 @@ class WiFiCharacteristicCallbacks: public BLECharacteristicCallbacks {
         Serial.print("Received Value: ");
         Serial.println(value);
         
-        // Simple comma-separated parsing "ssid,password"
+        // Simple comma-separated parsing "ssid,password,userId"
         int commaIndex = value.indexOf(',');
         if (commaIndex != -1) {
           String ssid = value.substring(0, commaIndex);
           String pass = value.substring(commaIndex + 1);
-          String userId = value.substring(commaIndex + 2);
+          int secondCommaIndex = value.indexOf(',', commaIndex + 1);
+          String userId = value.substring(secondCommaIndex + 1);
+          pass = value.substring(commaIndex + 1, secondCommaIndex);
+          userId = value.substring(secondCommaIndex + 1);
+
           ssid.trim();
           pass.trim();
           userId.trim();
@@ -109,6 +112,10 @@ class WiFiCharacteristicCallbacks: public BLECharacteristicCallbacks {
           pendingWiFiConnect = true;
 
           Serial.println("WiFi connection scheduled in main loop...");
+          Serial.print("SSID: ");
+          Serial.println(ssid);
+          Serial.print("Password: ");
+          Serial.println(pass);
         }
       }
     }
@@ -142,6 +149,7 @@ bool sendMeasurementData(double voltage, double current, double activePower, dou
 void setup() {
   Serial.begin(115200);
   Serial.println("Starting BLE and WiFi work!");
+  pinMode(RELAY_PIN, OUTPUT);
 
   // Setup MQTT server before attempting connection
   mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
@@ -167,10 +175,12 @@ void setup() {
     
     // Wait for connection with a timeout
     int retries = 0;
-    while (WiFi.status() != WL_CONNECTED && retries < 10) {
+    while (WiFi.status() != WL_CONNECTED && retries < 30) {
       delay(500);
+      Serial.print(".");
       retries++;
     }
+    Serial.println();
     
     if (WiFi.status() == WL_CONNECTED) {
       Serial.println("Connected with saved credentials!");
@@ -234,10 +244,12 @@ void loop() {
     
     // Wait for connection with a timeout
     int retries = 0;
-    while (WiFi.status() != WL_CONNECTED && retries < 10) { // 5 seconds timeout
+    while (WiFi.status() != WL_CONNECTED && retries < 30) { // 15 seconds timeout
       delay(500);
+      Serial.print(".");
       retries++;
     }
+    Serial.println();
     
     if (WiFi.status() == WL_CONNECTED) {
       Serial.println("WiFi connected!");
@@ -271,8 +283,22 @@ void loop() {
     unsigned long now = millis();
     if (now - lastMsg > 30000) { // 30 seconds
       lastMsg = now;
-      // Provide dummy data to match the function signature
-      sendMeasurementData(220.0, 1.5, 330.0, 12.5, 50.0, 0.95);
+      
+      float voltage = pzem.voltage();
+      float current = pzem.current();
+      float power = pzem.power();
+      float energy = pzem.energy();
+      float frequency = pzem.frequency();
+      float pf = pzem.pf();
+
+      if(isnan(voltage)) voltage = 0.0;
+      if(isnan(current)) current = 0.0;
+      if(isnan(power)) power = 0.0;
+      if(isnan(energy)) energy = 0.0;
+      if(isnan(frequency)) frequency = 0.0;
+      if(isnan(pf)) pf = 0.0;
+
+      sendMeasurementData(voltage, current, power, energy, frequency, pf);
     }
   }
   
